@@ -55,13 +55,17 @@ def _read_model_steps(p: Path) -> int:
     return 0
 
 
-def _resolve_rl_model(path: str) -> str:
+def _resolve_rl_model(path: str, expected_obs_dim: Optional[int] = None) -> str:
     """Return *path* if the .zip exists; otherwise auto-discover the model with
-    the highest number of training steps in the same directory."""
+    the highest number of training steps in the same directory, among the
+    models built for this network when *expected_obs_dim* is given."""
     if Path(str(path) + ".zip").exists():
         return path
     model_dir = Path(path).parent
     candidates = list(model_dir.glob("*.zip"))
+    if expected_obs_dim is not None:
+        candidates = [c for c in candidates
+                      if (d := _model_dims(c, {})[0]) is not None and _obs_compatible(d, expected_obs_dim)]
     if not candidates:
         return path
     best = max(candidates, key=_read_model_steps)
@@ -145,21 +149,24 @@ def _component_view(node) -> Optional[Dict[str, Any]]:
 # Objective breakdown (same shape the RL reward optimises — for the AI screen)
 # ============================================================================
 
-def _objective_terms(ns) -> Dict[str, float]:
-    """Live objective decomposition — mirrors NetworkRewardConfig (env reward)."""
+def _objective_terms(ns, topology) -> Dict[str, float]:
+    """Live objective decomposition — same weights and reference scales as the env
+    reward (NetworkRewardConfig with the network's rl_reward block)."""
+    from hytwin.rl.network_environment import NetworkRewardConfig
+    rc = NetworkRewardConfig(**topology.rl_reward)
     unmet_frac = ns.unmet_demand_kw / (ns.total_load_kw + 1e-9)
-    soc_dev = abs(ns.avg_h2_soc - 0.5)
-    unmet = -(9.0 * unmet_frac + 25.0 * unmet_frac ** 2)
-    if unmet_frac > 0.002:
-        unmet -= 0.5
+    soc_dev = abs(ns.avg_h2_soc - rc.soc_target)
+    unmet = -(rc.w_unmet_linear * unmet_frac + rc.w_unmet_quadratic * unmet_frac ** 2)
+    if unmet_frac > rc.unmet_tolerance:
+        unmet -= rc.w_unmet_event
     return {
-        "cost": round(-1.0 * (ns.total_cost_eur_step / 5.0), 3),
-        "co2": round(-0.3 * (ns.total_co2_kg_step / 10.0), 3),
+        "cost": round(-rc.w_cost * (ns.total_cost_eur_step / rc.ref_cost_eur_step), 3),
+        "co2": round(-rc.w_co2 * (ns.total_co2_kg_step / rc.ref_co2_kg_step), 3),
         "unmet": round(unmet, 3),
-        "self_sufficiency": round(0.4 * ns.network_self_sufficiency, 3),
-        "renewable": round(0.3 * ns.network_renewable_fraction, 3),
-        "soc": round(0.3 * (1.0 - 2.0 * soc_dev), 3),
-        "curtailment": round(-0.1 * min(1.0, ns.total_curtailed_kw / 500.0), 3),
+        "self_sufficiency": round(rc.w_self_sufficiency * ns.network_self_sufficiency, 3),
+        "renewable": round(rc.w_renewable * ns.network_renewable_fraction, 3),
+        "soc": round(rc.w_soc_health * (1.0 - 2.0 * soc_dev), 3),
+        "curtailment": round(-rc.w_curtailment * min(1.0, ns.total_curtailed_kw / rc.ref_curtail_kw), 3),
     }
 
 
@@ -183,7 +190,10 @@ class NetworkSimulationWorker:
         self._dt = dt_seconds
         self._speed_factor = speed_factor
         self._seed = seed
-        self._rl_model_path = _resolve_rl_model(rl_model_path)
+        from hytwin.simulation.scenario import Scenario
+        from hytwin.rl.network_environment import obs_dim_for_n_sites
+        n_sites = len(Scenario.from_yaml(config_path).topology().site_ids)
+        self._rl_model_path = _resolve_rl_model(rl_model_path, obs_dim_for_n_sites(n_sites))
         self._rl_available = Path(str(self._rl_model_path) + ".zip").exists()
         self._q: queue.Queue = queue.Queue(maxsize=queue_maxsize)
         self._running = threading.Event()
@@ -264,7 +274,7 @@ class NetworkSimulationWorker:
     def _ensure_rl(self):
         if self._rl is None and self._rl_available:
             from hytwin.control.network_rl_controller import NetworkRLController
-            self._rl = NetworkRLController.from_model_path(self._rl_model_path, self._topo)
+            self._rl = NetworkRLController.from_model_path(self._rl_model_path, self._topo, self._twin)
         return self._rl
 
     def prepare(self) -> None:
@@ -441,7 +451,7 @@ class NetworkSimulationWorker:
         frame["weather"] = self._weather_view()
         frame["components"] = {sid: self.node_components(sid) for sid in self._twin.topology.site_ids}
         frame["actions"] = self._last_actions
-        frame["objective"] = _objective_terms(ns)
+        frame["objective"] = _objective_terms(ns, self._topo)
 
         new_events = self._detect_events(ns, frame["components"])
         frame["new_events"] = new_events
@@ -651,6 +661,13 @@ def _model_dims(p: Path, meta: Dict[str, Any]) -> "tuple[Optional[int], Optional
     return obs_dim, act_dim
 
 
+def _obs_compatible(obs_dim: int, expected_obs_dim: int) -> bool:
+    """A model fits the network if trained on the same sites, with or without site forecasts."""
+    from hytwin.rl.network_environment import infer_n_sites_from_obs_dim, obs_dim_for_n_sites
+    n = infer_n_sites_from_obs_dim(expected_obs_dim)
+    return n is not None and obs_dim in (obs_dim_for_n_sites(n), obs_dim_for_n_sites(n, forecast=True))
+
+
 def list_models(model_dir: Path, expected_obs_dim: Optional[int] = None) -> List[Dict[str, Any]]:
     if not model_dir.exists():
         return []
@@ -667,7 +684,7 @@ def list_models(model_dir: Path, expected_obs_dim: Optional[int] = None) -> List
                 meta = {}
         obs_dim, act_dim = _model_dims(p, meta)
         n_sites = meta.get("n_sites") or (infer_n_sites_from_obs_dim(obs_dim) if obs_dim else None)
-        compatible = (obs_dim == expected_obs_dim) if (obs_dim and expected_obs_dim) else None
+        compatible = _obs_compatible(obs_dim, expected_obs_dim) if (obs_dim and expected_obs_dim) else None
         # steps: prefer sidecar JSON, fall back to reading from zip internals
         steps = meta.get("timesteps_completed") or _read_model_steps(p)
         out.append({
@@ -789,7 +806,7 @@ class LiveCompareWorker:
             if strat == "classical":
                 self._controllers[strat] = NetworkClassicalController.from_network(twin)
             elif strat == "rl":
-                self._controllers[strat] = NetworkRLController.from_model_path(self._rl_model_path, self._topo)
+                self._controllers[strat] = NetworkRLController.from_model_path(self._rl_model_path, self._topo, twin)
             else:
                 self._controllers[strat] = None
 
@@ -1209,7 +1226,7 @@ def create_app(
             model_obs_dim, _ = probe_model_dims(path)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=f"Could not load model: {e}")
-        if expected is not None and model_obs_dim != expected:
+        if expected is not None and not _obs_compatible(model_obs_dim, expected):
             n_model = infer_n_sites_from_obs_dim(model_obs_dim) or "?"
             n_now = len(worker.topology.site_ids) if worker.topology else "?"
             raise HTTPException(status_code=409, detail=(

@@ -135,7 +135,9 @@ across links.
 2. for each site:  GridTwin.step(dt, weather[site], actions[site])
       → local production/consumption, local H2 SOC, local surplus/deficit
 3. dispatch_electric_lines(...) / dispatch_h2_pipelines(...)  (hytwin/network/dispatch.py)
-      • each site's net_balance = generation − demand
+      • each site's net_balance = generation − demand, from the models' actual
+        values (GridState.physical); the sensor-fused view, one step late, is
+        only what the controllers observe (NodeState renewable/FC/EL/load)
       • surplus/deficit routed across links, respecting capacity,
         resistive/compression losses, and availability
       • unresolved residual → that site's own GridConnectionModel
@@ -304,7 +306,8 @@ Without `w_storage_value`, an agent can make its cost term look artificially
 low by draining the H₂ tanks to zero — stored H₂ acts as "free" fuel from
 the reward's point of view. `w_storage_value` credits the reward when tank
 mass increases and debits it when tank mass decreases, valued at
-`h2_value_eur_per_kg` (≈4 €/kg — the same units as the grid-cost term). This
+`h2_value_eur_per_kg` (1.5 €/kg, what a kg saves when a fuel cell uses it — the
+same units as the grid-cost term). This
 internalises the reserve's replacement value directly into what the agent
 optimises, mirroring the `storage_adjusted_cost` KPI used for reporting, and
 is what prevents the reward-hacking behaviour described in §6.2.

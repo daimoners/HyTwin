@@ -138,13 +138,14 @@ defaults, no boilerplate. Key flags:
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--timesteps` | 200 000 | total environment steps |
+| `--timesteps` | 200 000 | total environment steps; a quick run. On the large network about 2M are needed to beat the classical controller over 30 days (0.5M are still worse) |
 | `--n-envs` | 4 | parallel `SubprocVecEnv` workers (one per CPU core) |
 | `--n-steps` | 576 | PPO rollout length per env |
 | `--seed` | 0 | RNG seed |
 | `--config` | `italy_network_large.yaml` | network scenario |
 | `--save` | `output/rl_models/net_ppo_large` | output path (no `.zip`) |
 | `--device` | `auto` | `auto` / `cpu` / `cuda` |
+| `--forecast` | `none` | `none` / `noisy` / `perfect`: per-site renewable, load and price forecasts (0–6, 6–24, 24–48 h) in the observation. `NetworkRLController` and the dashboard load such models too; they rebuild the forecasts from the running twin |
 
 **Parallel environments** (`n_envs > 1`) use `SubprocVecEnv` to run
 independent simulations in separate processes, each on its own CPU core.

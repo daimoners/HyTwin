@@ -181,11 +181,10 @@ class ElectrolyzerModel(BaseModel):
         ----------
         context keys:
           power_setpoint_kw : float — power setpoint from controller
-          temperature_c : float     — optional temperature override
         """
         setpoint = float(context.get("power_setpoint_kw", 0.0))
-        if "temperature_c" in context:
-            self._T_op = float(context["temperature_c"]) + 273.15
+        # context["temperature_c"] is the AIR temperature from the weather: the stack runs at the
+        # regulated operating temperature of its parameters (docs/02_physical_models.md)
         ts = context.get("timestamp", datetime.utcnow())
 
         # Ramp-rate limiting
@@ -200,9 +199,9 @@ class ElectrolyzerModel(BaseModel):
         h2_kg = self._power_to_h2(new_power, dt)
 
         # Stack efficiency: HHV-based
-        p_input_wh = new_power * dt / 3600.0  # Wh
-        if p_input_wh > 0 and h2_kg > 0:
-            eta_hhv = (h2_kg * HHV_H2 / 3600.0) / (p_input_wh * 1000.0 / 3600.0)  # dimensionless
+        e_input_j = new_power * 1000.0 * dt  # J
+        if e_input_j > 0 and h2_kg > 0:
+            eta_hhv = h2_kg * HHV_H2 / e_input_j  # dimensionless
         else:
             eta_hhv = 0.0
 

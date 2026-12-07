@@ -10,20 +10,24 @@ Design (per-node factored, see docs/08_network_layer_plan.md §8)
   plus two global time features.  Per-site block (8 features):
     [h2_soc, load/ref, renewable/ref, price/0.5, grid_available,
      fuel_cell/cap, electrolyzer/cap, net_balance/ref]
-  → obs_dim = 8·N + 2.
-* **Action** — a per-site block ``[el_setpoint, fc_setpoint, demand_response]``
-  in [0,1] → act_dim = 3·N.  The *inter-node flows and national-grid slack are
+  → obs_dim = 8·N + 2 (+ 6 network look-ahead features).  ``forecast="noisy"``
+  or ``"perfect"`` appends 9 features per site: mean renewable, load and price
+  over the next 0-6 h, 6-24 h and 24-48 h (see ``FORECAST_WINDOWS_H``).
+* **Action** — per site ``[el_setpoint, fc_setpoint, demand_response]`` in
+  [0,1], keeping only the levers the site actually has (no electrolyzer → no
+  el slot, etc.) → act_dim ≤ 3·N.  The *inter-node flows and national-grid slack are
   resolved by the F3 network dispatch*, exactly as for the classical controller,
   so the agent learns the same lever set (local assets) and must discover the
   network-aware coordination the rule controller had to be hand-tuned for.
 
 The reward is a network-level weighted objective (cost, CO₂, unmet demand,
-self-sufficiency, renewable use, H₂-SOC health).  Each episode's weather /
-price / grid randomness lives on an **isolated** ``numpy.random.Generator``
-subtree, seeded per-episode from Gymnasium's own ``self.np_random`` (see
-:meth:`NetworkH2GridEnv.reset`) — never the shared global RNG — so this env
-stays fully reproducible given ``reset(seed=…)`` and safe to run concurrently
-with any other simulation (e.g. a live dashboard) in the same process.
+self-sufficiency, renewable use, H₂-SOC health, demand-response cost).  Each
+episode's weather / price / grid randomness lives on an **isolated**
+``numpy.random.Generator`` subtree, seeded per-episode from Gymnasium's own
+``self.np_random`` (see :meth:`NetworkH2GridEnv.reset`) — never the shared
+global RNG — so this env stays fully reproducible given ``reset(seed=…)`` and
+safe to run concurrently with any other simulation (e.g. a live dashboard) in
+the same process.
 """
 
 from __future__ import annotations
@@ -41,7 +45,8 @@ from ..network.network_twin import NetworkTwin
 from ..network.network_state import NetworkState
 from ..network.dispatch import site_soc
 from ..models import (
-    ElectrolyzerModel, FuelCellModel, EnergyLoadModel,
+    ElectrolyzerModel, FuelCellModel, EnergyLoadModel, PhotovoltaicModel, WindTurbineModel,
+    GridConnectionModel,
 )
 from .forecast_utils import _solar_elevation_deg, _ghi_clear_sky
 
@@ -53,15 +58,21 @@ N_GLOBAL_OBS = 2
 FORECAST_HORIZONS_H = (1.0, 3.0)          # look-ahead horizons [hours]
 N_FORECAST = 3 * len(FORECAST_HORIZONS_H)  # solar, price-band, load per horizon
 
+# Optional multi-day look-ahead per site (forecast="noisy" / "perfect"): mean
+# renewable, load and price over each window, read from a shadow copy of the
+# weather / price / load / PV / wind models (they do not depend on actions).
+FORECAST_WINDOWS_H = ((0, 6), (6, 24), (24, 48))
+# Relative error (1 sigma) per window for renewable, load, price; it drifts
+# slowly (AR(1), FORECAST_ERR_TAU_H) like a real forecast instead of white noise.
+# ponytail: rough day-ahead magnitudes, calibrate against real forecast errors if available.
+FORECAST_ERR = np.array([[0.05, 0.02, 0.05], [0.15, 0.05, 0.10], [0.25, 0.08, 0.15]])
+FORECAST_ERR_TAU_H = 6.0
+N_SITE_FORECAST = 3 * len(FORECAST_WINDOWS_H)
 
-def obs_dim_for_n_sites(n_sites: int) -> int:
-    """Observation-space size for a network with *n_sites* nodes."""
-    return N_SITE_OBS * n_sites + N_GLOBAL_OBS + N_FORECAST
 
-
-def act_dim_for_n_sites(n_sites: int) -> int:
-    """Action-space size for a network with *n_sites* nodes."""
-    return N_SITE_ACT * n_sites
+def obs_dim_for_n_sites(n_sites: int, forecast: bool = False) -> int:
+    """Observation-space size for a network with *n_sites* nodes (with or without site forecasts)."""
+    return (N_SITE_OBS + (N_SITE_FORECAST if forecast else 0)) * n_sites + N_GLOBAL_OBS + N_FORECAST
 
 
 def infer_n_sites_from_obs_dim(obs_dim: int) -> Optional[int]:
@@ -73,9 +84,10 @@ def infer_n_sites_from_obs_dim(obs_dim: int) -> Optional[int]:
     surface as an opaque crash inside ``model.predict()`` mid-simulation).
     """
     rem = obs_dim - N_GLOBAL_OBS - N_FORECAST
-    if rem <= 0 or rem % N_SITE_OBS != 0:
-        return None
-    return rem // N_SITE_OBS
+    for per_site in (N_SITE_OBS, N_SITE_OBS + N_SITE_FORECAST):     # without / with site forecasts
+        if rem > 0 and rem % per_site == 0:
+            return rem // per_site
+    return None
 
 
 def _pun_band_factor(ts: datetime) -> float:
@@ -97,6 +109,49 @@ def _load_diurnal_factor(ts: datetime) -> float:
     h = ts.hour + ts.minute / 60.0
     hump = max(0.0, np.sin(np.pi * (h - 6.0) / 14.0)) if 6.0 <= h <= 20.0 else 0.0
     return float(0.62 + 0.38 * hump)
+
+
+class _ExogShadow:
+    """Copy of a twin's exogenous models (weather, price, load, PV, wind, grid outages) stepped on its own."""
+
+    def __init__(self, twin: NetworkTwin) -> None:
+        import copy
+        self._weather = copy.deepcopy(twin._weather)
+        self._sites = {
+            sid: (copy.deepcopy(gt._cost_model),
+                  copy.deepcopy([n.model for n in gt._nodes.values()
+                                 if isinstance(n.model, (PhotovoltaicModel, WindTurbineModel, EnergyLoadModel,
+                                                         GridConnectionModel))]))
+            for sid, gt in twin._sites.items()
+        }
+
+    def step(self, dt: float, ts: datetime) -> Dict[str, Tuple[float, ...]]:
+        """(renewable_kw, load_kw before DR, buy price, sell price €/kWh, air temperature °C,
+        grid available 0/1) per site, as in GridTwin.step."""
+        weather = self._weather.step(ts)
+        out = {}
+        for sid, (cost, models) in self._sites.items():
+            wx = weather[sid]
+            if cost is not None:
+                cf = (0.5 * min(1.0, max(0.0, wx.get("ghi_wm2", 0.0)) / 850.0)
+                      + 0.5 * min(1.0, max(0.0, wx.get("wind_speed_ms", 0.0)) / 11.0))
+                cost.step(ts, dt, renewable_cf=cf)
+            ren = load = 0.0
+            grid = []
+            for m in models:
+                v = m.step(dt, {**wx, "timestamp": ts}).values
+                if isinstance(m, PhotovoltaicModel):
+                    ren += v.get("power_ac_kw", 0.0)
+                elif isinstance(m, WindTurbineModel):
+                    ren += v.get("power_kw", 0.0)
+                elif isinstance(m, GridConnectionModel):
+                    grid.append(m.available)
+                else:
+                    load += v.get("load_kw", 0.0)
+            price = cost.get_buy_price(ts) if cost is not None else 0.15
+            sell = cost.get_sell_price(ts) if cost is not None else price * 0.28
+            out[sid] = (ren, load, price, sell, wx.get("temperature_c", 15.0), float(any(grid)))
+        return out
 
 
 @dataclass
@@ -121,10 +176,21 @@ class NetworkRewardConfig:
     # this term internalises the reserve's replacement value so the policy is
     # sustainable, mirroring the ``storage_adjusted_cost`` KPI.
     w_storage_value: float = 1.0
-    h2_value_eur_per_kg: float = 4.0
+    # Grid cost a fuel cell actually saves per kg burned (measured, random
+    # days: ~0.7-1.5 €/kg large, ~1.0-2.0 €/kg pilot).  4.0 made producing H₂
+    # from the grid pay off and using it a loss, so agents hoarded H₂.
+    h2_value_eur_per_kg: float = 1.5
+    # Demand response is not free: shed load is paid back to consumers at
+    # ``dr_cost_eur_per_kwh``.  Without it the agent sheds load at every step.
+    w_demand_response: float = 1.0
+    dr_cost_eur_per_kwh: float = 0.20
     soc_target: float = 0.5
-    ref_cost_eur_step: float = 5.0
-    ref_co2_kg_step: float = 10.0
+    # Typical |cost| and CO2 per step on the pilot network over random days
+    # (spento/classical, 40 days: ~12-13 EUR, ~22-26 kg); 5 / 10 were tuned
+    # on a single June Saturday.  A topology's ``rl_reward`` YAML block
+    # overrides these (see NetworkH2GridEnv).
+    ref_cost_eur_step: float = 13.0
+    ref_co2_kg_step: float = 25.0
     ref_curtail_kw: float = 500.0
 
 
@@ -140,13 +206,17 @@ class NetworkH2GridEnv(gym.Env):
         episode_steps: int = 144,
         start_time: Optional[datetime] = None,
         reward_config: Optional[NetworkRewardConfig] = None,
+        forecast: str = "none",
     ) -> None:
         super().__init__()
+        if forecast not in ("none", "noisy", "perfect"):
+            raise ValueError(f"forecast must be none, noisy or perfect, not {forecast!r}")
+        self._forecast = forecast
         self._topo = topology
         self._dt = float(dt_seconds)
         self._ep_len = int(episode_steps)
         self._start = start_time or datetime(2024, 6, 15, 0, 0)
-        self._rc = reward_config or NetworkRewardConfig()
+        self._rc = reward_config or NetworkRewardConfig(**topology.rl_reward)
 
         self._site_ids: List[str] = list(topology.site_ids)
         self._n = len(self._site_ids)
@@ -183,8 +253,21 @@ class NetworkH2GridEnv(gym.Env):
         self._lon = float(np.mean([l.lon for l in locs])) if locs else 12.5
         self._alt = float(np.mean([l.alt_m for l in locs])) if locs else 50.0
 
+        # One action slot per lever the site has (el / fc / dr), in site order.
+        self._act_slots: List[Tuple[str, str]] = [
+            (sid, kind) for sid in self._site_ids
+            for kind, ids in (("el", self._el_ids[sid]), ("fc", self._fc_ids[sid]),
+                              ("dr", self._load_ids[sid]))
+            if ids
+        ]
+        # Position of each slot in the old fixed 3-per-site layout (legacy models).
+        self._legacy_idx = [self._site_ids.index(sid) * N_SITE_ACT + ("el", "fc", "dr").index(kind)
+                            for sid, kind in self._act_slots]
+
         obs_dim = N_SITE_OBS * self._n + N_GLOBAL_OBS + N_FORECAST
-        act_dim = N_SITE_ACT * self._n
+        if forecast != "none":
+            obs_dim += N_SITE_FORECAST * self._n
+        act_dim = len(self._act_slots)
         self.observation_space = spaces.Box(-2.0, 2.0, shape=(obs_dim,), dtype=np.float32)
         self.action_space = spaces.Box(0.0, 1.0, shape=(act_dim,), dtype=np.float32)
 
@@ -209,10 +292,21 @@ class NetworkH2GridEnv(gym.Env):
         # `numpy.random` state (safe for concurrent training + live sim).
         episode_seed = int(self.np_random.integers(0, 2**31 - 1))
         self._twin = NetworkTwin(self._topo, soc_target=self._rc.soc_target, seed=episode_seed)
-        self._ts = self._start
+        # Random start day (all seasons, weekdays and tariff bands), as in
+        # advanced_environment; options={"random_start": False} keeps start_time.
+        random_start = True if options is None else bool(options.get("random_start", True))
+        day_offset = int(self.np_random.integers(0, 365)) if random_start else 0
+        self._ts = self._start + timedelta(days=day_offset)
         self._step_count = 0
         self._last_state = None
         self._prev_h2_total = self._total_h2()
+        if self._forecast != "none":
+            # Drawn after the twin seed and start day, so those stay the same as with forecast="none".
+            self._fc_rng = np.random.default_rng(int(self.np_random.integers(0, 2**31 - 1)))
+            self._fc_err = self._fc_rng.normal(size=(len(FORECAST_WINDOWS_H), self._n, 3))
+            self._shadow = _ExogShadow(self._twin)
+            self._fut: List[np.ndarray] = []
+            self._fut_t0 = self._ts
         return self._observe_cold(), {}
 
     def step(self, action: np.ndarray):
@@ -235,18 +329,18 @@ class NetworkH2GridEnv(gym.Env):
     # ------------------------------------------------------------------
 
     def _decode(self, action: np.ndarray) -> Dict[str, Dict[str, Dict[str, Any]]]:
-        out: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        for i, sid in enumerate(self._site_ids):
-            base = i * N_SITE_ACT
-            el_f, fc_f, dr_f = action[base], action[base + 1], action[base + 2]
-            site_act: Dict[str, Dict[str, Any]] = {}
-            for eid, rated in self._el_ids[sid]:
-                site_act[eid] = {"power_setpoint_kw": float(el_f) * rated}
-            for fid, rated in self._fc_ids[sid]:
-                site_act[fid] = {"power_setpoint_kw": float(fc_f) * rated}
-            for lid in self._load_ids[sid]:
-                site_act[lid] = {"demand_response": float(dr_f) * 0.2}
-            out[sid] = site_act
+        out: Dict[str, Dict[str, Dict[str, Any]]] = {sid: {} for sid in self._site_ids}
+        for (sid, kind), f in zip(self._act_slots, action):
+            f = float(f)
+            if kind == "el":
+                for eid, rated in self._el_ids[sid]:
+                    out[sid][eid] = {"power_setpoint_kw": f * rated}
+            elif kind == "fc":
+                for fid, rated in self._fc_ids[sid]:
+                    out[sid][fid] = {"power_setpoint_kw": f * rated}
+            else:
+                for lid in self._load_ids[sid]:
+                    out[sid][lid] = {"demand_response": f * 0.2}
         return out
 
     # ------------------------------------------------------------------
@@ -261,7 +355,28 @@ class NetworkH2GridEnv(gym.Env):
             feats += [soc, 0.0, 0.0, 0.30 / 0.5, 1.0, 0.0, 0.0, 0.0]
         feats += self._time_feats(self._ts)
         feats += self._forecast_feats(self._ts)
+        feats += self._site_forecast_feats()
         return np.clip(np.array(feats, dtype=np.float32), -2.0, 2.0)
+
+    def _site_forecast_feats(self) -> List[float]:
+        """Per site, mean renewable/ref, load/ref and price/0.5 over each FORECAST_WINDOWS_H window."""
+        if self._forecast == "none":
+            return []
+        per_h = 3600.0 / self._dt
+        c = self._step_count                      # index of the next step
+        need = c + int(FORECAST_WINDOWS_H[-1][1] * per_h)
+        while len(self._fut) < need:
+            k = len(self._fut)
+            v = self._shadow.step(self._dt, self._fut_t0 + timedelta(seconds=self._dt * k))
+            self._fut.append(np.array([[v[s][0] / self._renew_ref[s], v[s][1] / self._load_ref[s], v[s][2] / 0.5]
+                                       for s in self._site_ids]))
+        fut = np.array(self._fut[c:need])          # (steps, sites, 3)
+        win = np.stack([fut[int(a * per_h):int(b * per_h)].mean(axis=0) for a, b in FORECAST_WINDOWS_H])
+        if self._forecast == "noisy":
+            phi = np.exp(-self._dt / (FORECAST_ERR_TAU_H * 3600.0))
+            self._fc_err = phi * self._fc_err + np.sqrt(1 - phi ** 2) * self._fc_rng.normal(size=self._fc_err.shape)
+            win = np.maximum(0.0, win * (1.0 + FORECAST_ERR[:, None, :] * self._fc_err))
+        return win.transpose(1, 0, 2).reshape(-1).tolist()    # site-major: window × (ren, load, price)
 
     def _forecast_feats(self, ts: datetime) -> List[float]:
         """
@@ -299,6 +414,7 @@ class NetworkH2GridEnv(gym.Env):
             ]
         feats += self._time_feats(ns.timestamp)
         feats += self._forecast_feats(ns.timestamp)
+        feats += self._site_forecast_feats()
         return np.clip(np.array(feats, dtype=np.float32), -2.0, 2.0)
 
     @staticmethod
@@ -334,20 +450,32 @@ class NetworkH2GridEnv(gym.Env):
             delta_h2 * rc.h2_value_eur_per_kg / rc.ref_cost_eur_step
         )
 
+        dr_term = -rc.w_demand_response * (
+            self._dr_shed_kw() * self._dt / 3600.0 * rc.dr_cost_eur_per_kwh / rc.ref_cost_eur_step
+        )
+
         total = (cost_term + co2_term + unmet_term + ss_term + renew_term
-                 + soc_term + curt_term + storage_term)
+                 + soc_term + curt_term + storage_term + dr_term)
         terms = {
             "cost": cost_term, "co2": co2_term, "unmet": unmet_term,
             "self_sufficiency": ss_term, "renewable": renew_term,
             "soc": soc_term, "curtailment": curt_term, "storage": storage_term,
+            "demand_response": dr_term,
         }
         return total, terms
 
+    def _dr_shed_kw(self) -> float:
+        return float(sum(
+            self._twin.site(sid).nodes[lid].model.state.values.get("dr_shed_kw", 0.0)
+            for sid in self._site_ids for lid in self._load_ids[sid]
+        ))
+
     def _total_h2(self) -> float:
+        # Tanks plus gas in transit: an H2 transfer is not a loss.
         return float(sum(
             sum(t.mass_kg for t in tanks)
             for tanks in self._twin._tanks_by_site.values()
-        ))
+        ) + sum(p.linepack_kg for p in self._twin._pipe_models.values()))
 
     # ------------------------------------------------------------------
     @property
