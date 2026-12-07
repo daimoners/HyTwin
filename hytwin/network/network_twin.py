@@ -417,6 +417,18 @@ class NetworkTwin:
     def site(self, site_id: str) -> GridTwin:
         return self._sites[site_id]
 
+    def forecast_weather(
+        self, site_id: str, timestamp: datetime, n_steps: int, dt_seconds: float,
+    ) -> List[Dict[str, float]]:
+        """
+        Noise-free expected-value weather forecast for one site — delegates to
+        :meth:`~hytwin.weather.weather_model.WeatherModel.forecast`, which uses
+        only the site's currently-known AR(1) state (no stochastic future
+        draws). Exposed here so controllers (e.g. an MPC/optimisation-based
+        one) can plan ahead without reaching into ``NetworkTwin`` internals.
+        """
+        return self._weather.model(site_id).forecast(timestamp, n_steps, dt_seconds)
+
     def history(self, last: Optional[int] = None) -> List[NetworkState]:
         return self._history[-last:] if last else list(self._history)
 

@@ -112,7 +112,7 @@ def train_network_agent(
     )
 
     # Build final callback list: optional dashboard callback + best-model saver
-    best_cb = _BestModelCallback(save_path) if save_path else None
+    best_cb = _make_best_model_callback(save_path) if save_path else None
     cbs = [c for c in [callback, best_cb] if c is not None]
     final_cb = CallbackList(cbs) if len(cbs) > 1 else (cbs[0] if cbs else None)
 
@@ -125,53 +125,40 @@ def train_network_agent(
     return model
 
 
-class _BestModelCallback:
-    """Saves <model_dir>/best_model.zip whenever a new best mean reward is found."""
+def _make_best_model_callback(save_path: str, window: int = 10):
+    """Returns a BaseCallback that saves <model_dir>/best_model.zip whenever a
+    new best mean episode reward (rolling window) is found.
 
-    def __init__(self, save_path: str, window: int = 10):
-        from stable_baselines3.common.callbacks import BaseCallback
+    Must be a *real* ``BaseCallback`` subclass (not a delegate/wrapper object):
+    SB3's ``model.learn(callback=...)`` only accepts a callback list or a true
+    ``BaseCallback`` as-is; anything else gets silently coerced into
+    ``ConvertCallback``, which invokes it as a plain ``callback(locals, globals)``
+    function — a wrapper that only forwards attributes via ``__getattr__``
+    (not ``__call__``, which Python looks up on the type, bypassing
+    ``__getattr__``) crashes with "object is not callable" the moment SB3
+    tries to call it.
+    """
+    from stable_baselines3.common.callbacks import BaseCallback
 
-        class _Inner(BaseCallback):
-            def __init__(inner_self):
-                super().__init__()
-                inner_self._best = -float("inf")
-                inner_self._ep_rewards: list[float] = []
-                inner_self._best_path = str(Path(save_path).parent / "best_model")
+    class _BestModelCallback(BaseCallback):
+        def __init__(self):
+            super().__init__()
+            self._best = -float("inf")
+            self._ep_rewards: list[float] = []
+            self._best_path = str(Path(save_path).parent / "best_model")
 
-            def _on_step(inner_self) -> bool:
-                for info in inner_self.locals.get("infos", []):
-                    if "episode" in info:
-                        inner_self._ep_rewards.append(float(info["episode"]["r"]))
-                recent = inner_self._ep_rewards[-window:]
-                if len(recent) >= window:
-                    mean = sum(recent) / len(recent)
-                    if mean > inner_self._best:
-                        inner_self._best = mean
-                        inner_self.model.save(inner_self._best_path)
-                        logger.info("New best model (mean reward %.2f) → %s.zip",
-                                    mean, inner_self._best_path)
-                return True
+        def _on_step(self) -> bool:
+            for info in self.locals.get("infos", []):
+                if "episode" in info:
+                    self._ep_rewards.append(float(info["episode"]["r"]))
+            recent = self._ep_rewards[-window:]
+            if len(recent) >= window:
+                mean = sum(recent) / len(recent)
+                if mean > self._best:
+                    self._best = mean
+                    self.model.save(self._best_path)
+                    logger.info("New best model (mean reward %.2f) → %s.zip",
+                                mean, self._best_path)
+            return True
 
-        self._inner = _Inner()
-
-    # delegate BaseCallback interface used by SB3
-    def __getattr__(self, name):
-        return getattr(self._inner, name)
-
-    def init_callback(self, model):
-        return self._inner.init_callback(model)
-
-    def on_training_start(self, locals_, globals_):
-        return self._inner.on_training_start(locals_, globals_)
-
-    def on_rollout_start(self):
-        return self._inner.on_rollout_start()
-
-    def on_step(self) -> bool:
-        return self._inner.on_step()
-
-    def on_rollout_end(self):
-        return self._inner.on_rollout_end()
-
-    def on_training_end(self):
-        return self._inner.on_training_end()
+    return _BestModelCallback()
